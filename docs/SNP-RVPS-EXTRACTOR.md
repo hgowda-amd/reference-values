@@ -172,9 +172,3 @@ The OVMF hash alone is not enough, because the OVMF metadata pages are part of t
 ## 5. Caveat
 
 The launch measurement depends on the exact kernel params and their order. The reference value must be updated every time the order of the kernel params changes, for example when a new Kata release reorders them.
-
-## 6. Delivery order
-
-1. reference-values: SNP measurement and publishing of multiple files.
-2. RVPS: `snp-measurement` extractor and registration path.
-3. End-to-end test on real SNP hardware, with the Rust runtime.
