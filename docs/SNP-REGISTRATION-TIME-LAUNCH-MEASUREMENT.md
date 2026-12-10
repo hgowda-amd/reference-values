@@ -1,19 +1,19 @@
-# SNP launch measurement: RVPS extractor implementation
+# SNP Launch Measurement Calculated at Registration Time (Option 2)
 
-Design for computing SEV-SNP launch measurement reference values: the `reference-values` repo publishes JSON inputs per release, and RVPS uses the `sev-snp-measure` tool to calculate the launch measurement from them. This is the detailed companion to the "RVPS extractor" option in the launch measurement issue, which covers the problem statement.
+Design for computing SEV-SNP launch measurement reference values: the `reference-values` repo publishes JSON inputs per release, and RVPS calculates the launch measurement from them with the Rust [`sev`](https://github.com/virtee/sev) crate. This is the detailed companion to Option 2 (calculate at registration time) in the launch measurement issue, which covers the problem statement.
 
 ## 1. Overview
 
 A single Kata release maps to many valid launch measurements, so the final digest has to be calculated per deployment. The work is split three ways:
 
-- **reference-values (CI, per release):** publishes everything that does not depend on the deployment: kernel and initrd hashes, OVMF hash and metadata, and the kernel params.
-- **User:** the workload or policy owner who registers the reference values. Optionally, they fill in the few deployment-specific values (vCPU count, CPU model and KBS IP), see section 2.2.
-- **RVPS:** calls `sev-snp-measure` with those inputs and stores the result as the `snp_launch_measurement` reference value.
+- **[reference-values](https://github.com/confidential-containers/reference-values) (CI, per release):** publishes everything that does not depend on the deployment: kernel and initrd hashes, OVMF hash and metadata, and the kernel params.
+- **User:** the workload or policy owner who registers the reference values. Optionally, they fill in the few deployment-specific values (vCPU count, CPU model and any extra kernel params such as the KBS address), see section 2.2.
+- **RVPS:** calls the `sev` crate's launch digest calculation (`snp_calc_launch_digest`) with those inputs and stores the result as the `snp_launch_measurement` reference value. RVPS is written in Rust, so it uses the crate directly instead of depending on the Python `sev-snp-measure` tool.
 
 | Component | Change |
 | --- | --- |
 | reference-values repo | New SNP measurement plugin that publishes two JSON files |
-| RVPS | New `snp-measurement` extractor that runs `sev-snp-measure` |
+| RVPS | New `snp-measurement` extractor that calculates the launch measurement with the `sev` crate |
 | Attestation Service, Kata, guest launch | None |
 
 ## 2. Flows
@@ -55,12 +55,12 @@ sequenceDiagram
     participant CI as reference-values CI
     participant U as User
     participant R as RVPS (trustee)
-    participant T as sev-snp-measure
+    participant T as sev crate
     participant S as RVPS store
 
     CI->>U: hashes.json, runtime-config.json (per Kata release)
     opt non-default Kata config, or Trustee values passed via kernel params
-        U->>U: edit user_generated fields in runtime-config.json<br/>(vcpu count, cpu_model, KBS IP)
+        U->>U: edit user_generated fields in runtime-config.json<br/>(vcpu count, cpu_model, kernel_appends)
     end
     U->>R: calculate(hashes.json, runtime-config.json)
     R->>T: launch measurement inputs
@@ -112,7 +112,7 @@ The SNP measurement does not add an entry to the single-value results, since it 
   "kernel_hash": "<sha256 hex>",
   "initrd_hash": "<sha256 hex>",
   "ovmf": {
-    "ovmf_hash": [97, 72, 195, 4, "... 48 bytes in total"],
+    "ovmf_hash": "6148c304f7d10a938fe220a0285310770e0caaaf2ac38c30d125acd981e235f1d405b3328a09e9417179642d6c8ac712",
     "metadata_items": [
       { "gpa": 8388608, "size": 36864, "section_type": "SnpSecMemory" },
       { "gpa": 8429568, "size": 12288, "section_type": "SnpSecMemory" },
@@ -131,12 +131,12 @@ The SNP measurement does not add an entry to the single-value results, since it 
 | Field | Use |
 | --- | --- |
 | `kernel_hash`, `initrd_hash` | SHA-256 of the artifacts, used for the kernel/initrd/cmdline hashes table. |
-| `ovmf.ovmf_hash` | 48-byte pre-folded digest of the OVMF firmware pages (not the SHA-256 of the file). |
+| `ovmf.ovmf_hash` | 48-byte pre-folded digest of the OVMF firmware pages (not the SHA-256 of the file), as a hex string like the other hashes. |
 | `ovmf.metadata_items` | OVMF metadata sections, each placed at its `gpa` by `section_type`. |
 | `ovmf.sev_hashes_table_gpa` | Where the hashes table goes, inside the `SnpKernelHashes` page. |
 | `ovmf.sev_es_reset_eip` | Reset address used for the AP VMSA pages. |
 
-The OVMF hash alone is not enough, because the OVMF metadata pages are part of the measurement and cannot be recovered from the hash. `sev-snp-measure` produces the same measurement whether it is given the OVMF binary or these precomputed values, so RVPS does not need the OVMF binary.
+The OVMF hash alone is not enough, because the OVMF metadata pages are part of the measurement and cannot be recovered from the hash. With the pre-folded digest and these metadata values, the calculation can continue from where the OVMF pages left off, so RVPS does not need the OVMF binary. Keeping `ovmf_hash` as a hex string also lets a user copy it straight into `sev-snp-measure --snp-ovmf-hash` if they want to check a value by hand (`sev-snp-measure` still needs the OVMF file passed with `--ovmf` for the metadata).
 
 ### 4.2 runtime-config.json
 
@@ -151,13 +151,16 @@ The OVMF hash alone is not enough, because the OVMF metadata pages are part of t
     "cpu_family": 25,
     "cpu_model_number": 1,
     "cpu_stepping": 1,
-    "kbs_ip": "0.0.0.0:8080"
+    "kernel_appends": [
+      "agent.aa_kbc_params=cc_kbc::http://0.0.0.0:8080"
+    ]
   }
 }
 ```
 
 - `kata_hardcoded_kernel_params`: fixed by Kata version and runtime. The user does not change them.
-- `user_generated`: the only fields the user edits. The KBS IP is here because it ends up in the kernel cmdline.
+- `user_generated`: the only fields the user edits.
+- `kernel_appends`: any extra kernel params the user passes through the Kata config (`kernel_params`), for example the KBS address when it isn't passed through initdata. Kata puts them after the rootfs params and before `selinux=`, so the calculation inserts them at the same place. The name is open for suggestions.
 - `cpu_family`, `cpu_model_number`, `cpu_stepping`: optional, in addition to `cpu_model`.
 
 ### 4.3 Where each input comes from
@@ -166,7 +169,7 @@ The OVMF hash alone is not enough, because the OVMF metadata pages are part of t
 | --- | --- | --- |
 | Kata config toml | vcpus, vcpu type, kernel, OVMF, `dm-mod.create`, `rootfstype`, debug, `selinux`, `agent.*`, cgroup | Pre-filled with Kata defaults; the user changes only what differs in their deployment |
 | Kata hardcoded | static kernel params | `kata_hardcoded_kernel_params` |
-| User generated | `nr_cpus`, `initcall_debug`, `agent.aa_kbc_params` (KBS IP) | `user_generated` |
+| User generated | vCPU count, CPU model, extra kernel params such as `initcall_debug` or `agent.aa_kbc_params` (KBS address) | `user_generated` (extra kernel params go in `kernel_appends`) |
 | OVMF | OVMF hash, metadata, reset address | `hashes.json` (generated, not edited) |
 
 ## 5. Caveat

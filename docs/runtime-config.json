@@ -19,6 +19,8 @@
     "cpu_family": 25,
     "cpu_model_number": 1,
     "cpu_stepping": 1,
-    "kbs_ip": "0.0.0.0:8080"
+    "kernel_appends": [
+      "agent.aa_kbc_params=cc_kbc::http://0.0.0.0:8080"
+    ]
   }
 }
